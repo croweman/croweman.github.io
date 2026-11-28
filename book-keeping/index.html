@@ -329,7 +329,15 @@
                 <h4>Miles Cost: £<span id="totalMilesCost"></span></h4>
                 <h4>Entries: <span id="totalEntries"></span></h4>
 
-                <div class="col-md-12 clear" style="padding-left: 0;padding-top: 5px">
+                <div class="form-group" style="width: 45%; padding-top: 5px">
+                    <label for="entriesDisplay">Display</label>
+                    <select id="entriesDisplay" class="form-control">
+                        <option value="month">By month</option>
+                        <option value="all">All in date range</option>
+                    </select>
+                </div>
+
+                <div id="yearMonthFilters" class="col-md-12 clear" style="padding-left: 0;padding-top: 5px">
                     <div class="form-group" style="width: 45%; float:left">
                         <label for="year">Year</label>
                         <select id="year" class="form-control" required=""></select>
