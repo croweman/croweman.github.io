@@ -173,7 +173,51 @@ const updateExpenseRecord = expense => updateDbRecord('expenses', expense);
 
 const updateCustomerRecord = customer => updateDbRecord('customer', customer);
 
+const updateQueryString = () => {
+    const params = new URLSearchParams(location.search);
+    params.set('view', currentView);
+    params.set('from', $('#fromDate').val());
+    params.set('to', $('#toDate').val());
+    params.set('display', $('#entriesDisplay').val());
+    history.replaceState(null, '', '?' + params.toString());
+};
+
+const setCurrentView = view => {
+    currentView = view;
+    updateQueryString();
+};
+
+const isValidDateString = value => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && !isNaN(new Date(value));
+
+const initialiseDateFilters = params => {
+    const from = params.get('from');
+    const to = params.get('to');
+
+    if (isValidDateString(from) && isValidDateString(to)) {
+        $('#fromDate').val(from);
+        $('#toDate').val(to);
+        return;
+    }
+
+    const today = new Date();
+    $('#toDate').val(getWhen(today));
+    $('#fromDate').val(getWhen(new Date(today.getFullYear(), today.getMonth() - (setting.numberOfMonthsToShow - 1), 1)));
+};
+
+const showInitialView = view => {
+    switch (view) {
+        case 'customers': customers(); break;
+        case 'expenses': expenses(); break;
+        case 'charts': google.charts.setOnLoadCallback(charts); break;
+        case 'tools': tools(); break;
+        case 'settings': showSettings(); break;
+        default: populateBookEntries();
+    }
+};
+
 const dateFiltersChanged = () => {
+    updateQueryString();
+
     if (currentView === 'entries') {
         populateBookEntries();
     }
@@ -500,7 +544,7 @@ const findCustomer = () => {
     var customers = allCustomers.filter(function(item) {return item.full.indexOf(filter) !== -1; });
 
     customers.forEach(function(customer) {
-        html += '<tr><td><input type="radio" name="customerradio" onclick="javascript:selectChosenCustomer();" value="' + customer.id + '" data-miles="' + customer.miles + '" data-summary="' + getFriendlyCustomerInformation(customer) + '"></td><td>' + customer.name  + '</td><td>' + customer.addressLine1  + '</td><td>' + customer.town + '</td></tr>';
+        html += '<tr class="selectableRow" onclick="javascript:$(this).find(\'input\').prop(\'checked\', true);selectChosenCustomer();"><td><input type="radio" name="customerradio" value="' + customer.id + '" data-miles="' + customer.miles + '" data-summary="' + getFriendlyCustomerInformation(customer) + '"></td><td>' + customer.name  + '</td><td>' + customer.addressLine1  + '</td><td>' + customer.town + '</td></tr>';
     });
 
     $('#results').show();
@@ -778,6 +822,8 @@ const updateSettings = () => {
         setting.emailcopy = emailcopy;
 
         await updateSettingRecord(setting);
+
+        history.replaceState(null, '', location.pathname);
         location.reload();
     });
 };
@@ -975,9 +1021,22 @@ const bookEntryDateFiltering = () => {
     $('#month').change(() => {
         showRelevantBookEntries();
     });
+
+    $('#entriesDisplay').change(() => {
+        updateQueryString();
+        findBookEntries();
+    });
+};
+
+const bookEntriesTableHeader = '<table class="table"><thead><tr><th>Date</th><th>Customer</th><th>Amount</th><th>Miles</th><th>Summary of work</th><th>Delete</th></tr></thead><tbody>';
+
+const getBookEntryRow = bookEntry => {
+    var bookEntryCustomer = allCustomersDictionary[bookEntry.customerId];
+    return '<tr class="selectableRow" onclick="javascript:editBookEntry(' + bookEntry.id + ');"><td>' + getFormattedDate(bookEntry.when) + '</td><td>' + bookEntryCustomer.friendly + '</td><td>£' + bookEntry.amount.toFixed(2) + '</td><td>' + bookEntryCustomer.miles.toFixed(2) + '</td><td>' + bookEntry.summary + '</td><td><button type="button" class="btn btn-primary" onclick="event.stopPropagation();deleteBookEntry(' + bookEntry.id  + ')">Delete</button></td></tr>';
 };
 
 const processBookEntries = (bookEntries, removeCollapseButton) => {
+    var showAll = $('#entriesDisplay').val() === 'all' && !removeCollapseButton;
     var html = "";
     var total = 0;
     var totalMiles = 0;
@@ -985,7 +1044,7 @@ const processBookEntries = (bookEntries, removeCollapseButton) => {
     var totalEntries = 0;
     var groupings = {};
 
-    if (bookEntries.length > 0) {
+    if (bookEntries.length > 0) {
         $('#bookEntriesSummary').show();
     }
 
@@ -1048,6 +1107,8 @@ const processBookEntries = (bookEntries, removeCollapseButton) => {
                 currentMilesCost += (miles * setting.costPerMile);
             });
 
+            if (showAll) return;
+
             var tableId = `${month}${year}`;
             var entries = groupings[year][month].length;
 
@@ -1056,14 +1117,13 @@ const processBookEntries = (bookEntries, removeCollapseButton) => {
             } else {
                 $('#bookEntriesSummary').hide();
             }
-            
-            html += '<table class="table"><thead><tr><th>Date</th><th>Customer</th><th>Amount</th><th>Miles</th><th>Summary of work</th><th>Delete</th></tr></thead><tbody>';
+
+            html += bookEntriesTableHeader;
 
             groupings[year][month].forEach(bookEntry => {
-                var bookEntryCustomer = allCustomersDictionary[bookEntry.customerId];
-                html += '<tr><td><a href="javascript:editBookEntry(' + bookEntry.id + ')">' + getFormattedDate(bookEntry.when) + '</a></td><td>' + bookEntryCustomer.friendly + '</td><td>£' + bookEntry.amount.toFixed(2) + '</td><td>' + bookEntryCustomer.miles.toFixed(2) + '</td><td>' + bookEntry.summary + '</td><td><button type="button" class="btn btn-primary" onclick="deleteBookEntry(' + bookEntry.id  + ')">Delete</button></td></tr>';
+                html += getBookEntryRow(bookEntry);
             });
-            
+
             html += '</tbody></table></div>';
             expand = false;
         });
@@ -1071,6 +1131,15 @@ const processBookEntries = (bookEntries, removeCollapseButton) => {
         addedMonths = true;
     });
 
+    $('#yearMonthFilters').toggle(!showAll);
+
+    if (showAll) {
+        html = '<div class="form-group">' + bookEntriesTableHeader;
+        bookEntries.forEach(bookEntry => {
+            html += getBookEntryRow(bookEntry);
+        });
+        html += '</tbody></table></div>';
+    }
 
     currentGroupings = groupings;
 
@@ -1087,7 +1156,7 @@ const populateBookEntries = async (providedBookEntries, removeCollapseButton) =>
     $('#findBookEntries').hide();
     $('#bookEntryFilter').val('');
 
-    currentView = 'entries';
+    setCurrentView('entries');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
     $('#findCustomer').hide();
@@ -1427,17 +1496,12 @@ const initialise = () => {
 
         await initialiseSettings();
 
-        var toDate = new Date().toISOString();
-        toDate = toDate.substr(0, toDate.indexOf('T'));
-        $('#toDate').val(toDate);
+        const params = new URLSearchParams(location.search);
+        initialiseDateFilters(params);
 
-        var today = new moment();
-        var fromDate = today.add('month', -(setting.numberOfMonthsToShow - 1));
-        fromDate = new Date(fromDate.toISOString());
-        fromDate.setDate(1);
-        fromDate = fromDate.toISOString();
-        fromDate = fromDate.substr(0, fromDate.indexOf('T'));
-        $('#fromDate').val(fromDate);
+        if (params.get('display') === 'all') {
+            $('#entriesDisplay').val('all');
+        }
 
         createCustomer();
         createBookEntry();
@@ -1479,7 +1543,7 @@ const initialise = () => {
 
         allCustomers = await getAllCustomers();
         buildCustomersDictionary(allCustomers);
-        populateBookEntries();
+        showInitialView(params.get('view'));
         promptForDownload();
     };
 };
@@ -1495,7 +1559,7 @@ const buildCustomersDictionary = customers => {
 };
 
 const customers = async () => {
-    currentView = 'customers';
+    setCurrentView('customers');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
     $('#findCustomer').hide();
@@ -1524,10 +1588,10 @@ const customers = async () => {
     $('#customersBody').append(html);
 };
 
-const getCustomerRow = customer => '<tr><td><a href="javascript:editCustomer(' + customer.id + ')">' + customer.name  + '<a/></td><td>' + customer.addressLine1  + '</td><td>' + customer.town + '</td><td>' + customer.postcode + '</td><td>' + customer.miles + '</td></tr>';
+const getCustomerRow = customer => '<tr class="selectableRow" onclick="javascript:editCustomer(' + customer.id + ');"><td>' + customer.name  + '</td><td>' + customer.addressLine1  + '</td><td>' + customer.town + '</td><td>' + customer.postcode + '</td><td>' + customer.miles + '</td></tr>';
 
 const expenses = async () => {
-    currentView = 'expenses';
+    setCurrentView('expenses');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
     $('#findCustomer').hide();
@@ -1556,7 +1620,7 @@ const expenses = async () => {
             total += expense.amount;
             totalMiles += expense.miles;
             totalMilesCost += (expense.miles * setting.costPerMile);
-            html += '<tr><td><a href="javascript:editExpense(' + expense.id + ')">' + getWhen(expense.when, true) + '<a/></td><td>' + expense.supplier  + '</td><td>' + expense.summary + '</td><td>' + expense.amount.toFixed(2) + '</td><td>' + expense.miles.toFixed(2) + '</td><td><button type="button" class="btn btn-primary" onclick="deleteExpense(' + expense.id  + ')">Delete</button></td></tr>';
+            html += '<tr class="selectableRow" onclick="javascript:editExpense(' + expense.id + ');"><td>' + getWhen(expense.when, true) + '</td><td>' + expense.supplier  + '</td><td>' + expense.summary + '</td><td>' + expense.amount.toFixed(2) + '</td><td>' + expense.miles.toFixed(2) + '</td><td><button type="button" class="btn btn-primary" onclick="event.stopPropagation();deleteExpense(' + expense.id  + ')">Delete</button></td></tr>';
         });
 
         $('#totalExpenses').html(total.toFixed(2));
@@ -1571,7 +1635,7 @@ const expenses = async () => {
 };
 
 const showSettings = async () => {
-    currentView = 'settings';
+    setCurrentView('settings');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
     $('#findCustomer').hide();
@@ -1594,7 +1658,7 @@ const showSettings = async () => {
 };
 
 const tools = () => {
-    currentView = 'tools';
+    setCurrentView('tools');
     $('#tools').show();
     $('#bookEntries').hide();
     $('#bookEntry').hide();
@@ -1618,7 +1682,7 @@ const getChartData = async () => {
     let bookEntries = await getAllBookEntries();
     var groupings = {};
 
-    if (bookEntries.length === 0) {
+    if (bookEntries.length === 0) {
         return [];
     }
 
@@ -1667,7 +1731,7 @@ const getChartData = async () => {
 const charts = async () => {
     $('#chartData').empty();
 
-    currentView = 'charts';
+    setCurrentView('charts');
     $('#tools').hide();
     $('#bookEntries').hide();
     $('#bookEntry').hide();
