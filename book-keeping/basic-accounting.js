@@ -22,8 +22,9 @@ const intRegEx = new RegExp(/^\d+$/);
 var openRequest;
 var db;
 var miles = 0;
-var timeOptions = [];
+var addingCustomerForBookEntry = false;
 var bookEntry;
+var expense;
 var customer;
 var allCustomers = [];
 var allCustomersDictionary = {};
@@ -47,11 +48,60 @@ const updateValidationIndicator = (id, valid) => {
 
 const hasValue = value => value.trim().length > 0;
 
+// stops characters like < and & in names or summaries breaking the tables
+const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
 const hasValidMoneyValue = value => moneyRegEx.test(value);
 
 const hasValidMilesValue = value => milesRegEx.test(value);
 
 const hasValidInteger = value => intRegEx.test(value);
+
+// Completes a partly typed time and returns HH:MM, or null if invalid. Work runs 09:00-21:00,
+// so a single digit hour of 1-8 means the afternoon (2 -> 14:00), but 08:10 typed in full stays 08:10.
+// e.g. 10 -> 10:00, 103 -> 10:30, 930 -> 09:30, 215 -> 14:15, 1430 -> 14:30, 9.15 -> 09:15
+const normaliseTime = value => {
+    const toTime = (hourText, minutes) => {
+        let hour = parseInt(hourText, 10);
+        if (hourText.length === 1 && hour >= 1 && hour <= 8) hour += 12;
+        if (hour > 23 || minutes > 59) return null;
+        return String(hour).padStart(2, '0') + ':' + String(minutes).padStart(2, '0');
+    };
+
+    // a single minute digit means tens, e.g. 10:3 -> 10:30
+    const toMinutes = text => text.length === 0 ? 0 : text.length === 1 ? parseInt(text, 10) * 10 : parseInt(text, 10);
+
+    const text = value.trim();
+
+    const separated = /^(\d{1,2})[:.](\d{0,2})$/.exec(text);
+    if (separated) return toTime(separated[1], toMinutes(separated[2]));
+
+    if (!/^\d{1,4}$/.test(text)) return null;
+
+    switch (text.length) {
+        case 1:
+            return toTime(text, 0);
+        case 2:
+            return parseInt(text, 10) <= 23 ? toTime(text, 0) : toTime(text[0], toMinutes(text[1]));
+        case 3: {
+            // HH + tens of minutes (103 -> 10:30) or H + MM (215 -> 14:15): prefer whichever lands on a quarter hour
+            const candidates = [[text.slice(0, 2), toMinutes(text[2])], [text[0], toMinutes(text.slice(1))]]
+                .map(([hour, minutes]) => ({ time: toTime(hour, minutes), quarter: minutes % 15 === 0 }))
+                .filter(candidate => candidate.time !== null);
+            const best = candidates.find(candidate => candidate.quarter) || candidates[0];
+            return best ? best.time : null;
+        }
+        default:
+            return toTime(text.slice(0, 2), parseInt(text.slice(2), 10));
+    }
+};
+
+const hasValidTime = value => normaliseTime(value) !== null;
+
+const setWhenTime = time => {
+    $('#whenTimeText').val(time);
+    $('#whenTime').val(time);
+};
 
 const hasValidEmail = value => {
     value = value.trim();
@@ -179,7 +229,47 @@ const updateQueryString = () => {
     params.set('from', $('#fromDate').val());
     params.set('to', $('#toDate').val());
     params.set('display', $('#entriesDisplay').val());
+
+    // each view only keeps its own filters
+    const onEntries = currentView === 'entries';
+    const onCustomers = currentView === 'customers';
+    const setOrDelete = (name, value) => value ? params.set(name, value) : params.delete(name);
+    setOrDelete('year', onEntries && $('#year').val());
+    setOrDelete('month', onEntries && $('#month').val());
+    setOrDelete('search', onEntries && $('#bookEntryFilter').val().trim());
+    setOrDelete('customerSearch', onCustomers && $('#customerFilter').val().trim());
+
     history.replaceState(null, '', '?' + params.toString());
+};
+
+const selectOptionIfPresent = (selectId, value) => {
+    if (!value) return false;
+    const exists = $('#' + selectId + ' option').filter((i, option) => option.value === value).length > 0;
+    if (exists) $('#' + selectId).val(value).change();
+    return exists;
+};
+
+const restoreEntryFilters = async params => {
+    const search = params.get('search');
+
+    if (search) {
+        $('#findBookEntries').show();
+        $('#bookEntryFilter').val(search);
+        await findBookEntries();
+    }
+
+    selectOptionIfPresent('year', params.get('year'));
+    selectOptionIfPresent('month', params.get('month'));
+    updateQueryString();
+};
+
+const restoreCustomerFilter = params => {
+    const search = params.get('customerSearch');
+
+    if (search) {
+        $('#customerFilter').val(search);
+        findCustomer2();
+    }
 };
 
 const setCurrentView = view => {
@@ -204,14 +294,14 @@ const initialiseDateFilters = params => {
     $('#fromDate').val(getWhen(new Date(today.getFullYear(), today.getMonth() - (setting.numberOfMonthsToShow - 1), 1)));
 };
 
-const showInitialView = view => {
-    switch (view) {
-        case 'customers': customers(); break;
+const showInitialView = async params => {
+    switch (params.get('view')) {
+        case 'customers': await customers(); restoreCustomerFilter(params); break;
         case 'expenses': expenses(); break;
         case 'charts': google.charts.setOnLoadCallback(charts); break;
         case 'tools': tools(); break;
         case 'settings': showSettings(); break;
-        default: populateBookEntries();
+        default: await populateBookEntries(); await restoreEntryFilters(params);
     }
 };
 
@@ -241,6 +331,31 @@ const dateFilters = () => {
     });
 }
 
+// forBookEntry: once added, return to the book entry form with the new customer selected
+const showCreateCustomer = (forBookEntry, name) => {
+    addingCustomerForBookEntry = forBookEntry;
+    $('#bookEntries').hide();
+    $('#bookEntry').hide();
+    $('#createCustomerError').hide();
+    $('#customers').hide();
+    $('#name').val(name);
+    $('#addressLine1').val('');
+    $('#town').val('March');
+    $('#postcode').val('-');
+    $('#miles').val('0');
+    $('#createCustomer').show();
+    $('#updateCustomer').hide();
+    $('#customerDetails').show();
+
+    removeValidationStatus('name');
+    removeValidationStatus('addressLine1');
+    removeValidationStatus('town');
+    removeValidationStatus('postcode');
+    removeValidationStatus('miles');
+
+    $('#name').focus();
+};
+
 function createCustomer() {
     addValidation('name', hasValue);
     addValidation('addressLine1', hasValue);
@@ -248,33 +363,8 @@ function createCustomer() {
     addValidation('postcode', hasValue);
     addValidation('miles', hasValidMilesValue);
 
-    function createCustomerModalClick() {
-        $('#bookEntries').hide();
-        $('#bookEntry').hide();
-        $('#findCustomer').hide();
-        $('#createCustomerError').hide();
-        $('#customers').hide();
-        $('#name').val('');
-        $('#addressLine1').val('');
-        $('#town').val('March');
-        $('#postcode').val('-');
-        $('#miles').val('0');
-        $('#createCustomer').show();
-        $('#updateCustomer').hide();
-        $('#customerDetails').show();
-
-        removeValidationStatus('name');
-        removeValidationStatus('addressLine1');
-        removeValidationStatus('town');
-        removeValidationStatus('postcode');
-        removeValidationStatus('miles');
-
-        $('#name').focus();
-    }
-
-    $('#createCustomerModal').click(createCustomerModalClick);
-    $('#createCustomerModal2').click(createCustomerModalClick);
-    $('#createCustomerModal3').click(createCustomerModalClick);
+    $('#createCustomerModal').click(() => showCreateCustomer(false, ''));
+    $('#createCustomerModal2').click(() => showCreateCustomer(false, ''));
 
     $('#createCustomer').click(async () => {
         $('#createCustomerError').hide();
@@ -301,7 +391,7 @@ function createCustomer() {
             full: (name + addressLine1 + town + postcode).toLowerCase()
         };
         
-        await addCustomer(customer);
+        var id = await addCustomer(customer);
 
         allCustomers = await getAllCustomers();
 
@@ -309,6 +399,13 @@ function createCustomer() {
 
         $('#customerDetails').hide();
         scrollToTop();
+
+        if (addingCustomerForBookEntry) {
+            addingCustomerForBookEntry = false;
+            setBookEntryCustomer(allCustomersDictionary[id]);
+            return;
+        }
+
         customers();
     });
 }
@@ -318,7 +415,6 @@ const editCustomer = async id => {
     $('#bookEntries').hide();
     $('#createCustomerError').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#bookEntry').hide();
     $('#createBookEntry').hide();
     $('#customers').hide();
@@ -376,142 +472,308 @@ const updateCustomer = () => {
     });
 };
 
+// --- quick book entry: customer search, time default, prefill and Add & Next ---
+
+var editingBookEntry = false;
+var customerSuggestions = [];
+var highlightedSuggestion = 0;
+var lastPrefill = { summary: '', amount: '' };
+
+const getBookEntriesOn = date => new Promise((resolve, reject) => {
+    const index = db.transaction('bookEntry', 'readonly').objectStore('bookEntry').index('when');
+    const request = index.openCursor(IDBKeyRange.bound(new Date(date + 'T00:00:00'), new Date(date + 'T23:59:59')), 'prev');
+    request.onsuccess = processDbCursor(request, resolve);
+    request.onerror = e => reject(e);
+});
+
+// next 15 minute slot after the latest entry on the date, or 09:00 if there are none
+const getDefaultTimeFor = async date => {
+    const entries = await getBookEntriesOn(date);
+
+    if (entries.length === 0) return '09:00';
+
+    const latest = entries[0].when;
+    const minutes = Math.floor((latest.getHours() * 60 + latest.getMinutes()) / 15) * 15 + 15;
+
+    if (minutes >= 24 * 60) return String(latest.getHours()).padStart(2, '0') + ':' + String(latest.getMinutes()).padStart(2, '0');
+
+    return String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
+};
+
+const setDefaultTime = async () => {
+    const date = $('#when').val();
+    if (date.length === 0) return;
+    setWhenTime(await getDefaultTimeFor(date));
+};
+
+const hideCustomerSuggestions = () => {
+    $('#customerSuggestions').hide();
+    customerSuggestions = [];
+};
+
+const renderCustomerSuggestions = () => {
+    const text = $('#customer').val().trim();
+
+    if (text.length === 0) {
+        hideCustomerSuggestions();
+        return;
+    }
+
+    const filter = text.toLowerCase();
+    const matches = allCustomers.filter(c => c.full.indexOf(filter) !== -1 || c.friendly.toLowerCase().indexOf(filter) !== -1).slice(0, 10);
+
+    customerSuggestions = matches.map(c => ({ customer: c })).concat([{ addNew: text }]);
+
+    if (highlightedSuggestion >= customerSuggestions.length) highlightedSuggestion = 0;
+
+    let html = '';
+    customerSuggestions.forEach((suggestion, i) => {
+        if (suggestion.addNew !== undefined && i > 0) html += '<li role="separator" class="divider"></li>';
+        const label = suggestion.customer ? escapeHtml(suggestion.customer.friendly) : '+ Add new customer "' + escapeHtml(suggestion.addNew) + '"';
+        html += '<li' + (i === highlightedSuggestion ? ' class="active"' : '') + '><a href="#" data-index="' + i + '">' + label + '</a></li>';
+    });
+
+    $('#customerSuggestions').html(html).show();
+};
+
+const chooseCustomerSuggestion = index => {
+    const suggestion = customerSuggestions[index];
+    if (!suggestion) return;
+
+    hideCustomerSuggestions();
+
+    if (suggestion.customer) {
+        setBookEntryCustomer(suggestion.customer);
+    } else {
+        showCreateCustomer(true, suggestion.addNew);
+    }
+};
+
+const getLatestBookEntryForCustomer = async customerId => {
+    const entries = await getAllBookEntries(true);
+    return entries.find(entry => entry.customerId === customerId);
+};
+
+// copies summary and amount from the customer's latest entry, without overwriting anything typed
+const prefillFromLatestEntry = async customerId => {
+    const latest = await getLatestBookEntryForCustomer(customerId);
+    const next = latest ? { summary: latest.summary, amount: latest.amount.toFixed(2) } : { summary: '', amount: '' };
+
+    if ($('#summary').val() === '' || $('#summary').val() === lastPrefill.summary) $('#summary').val(next.summary);
+    if ($('#amount').val() === '' || $('#amount').val() === lastPrefill.amount) $('#amount').val(next.amount);
+
+    lastPrefill = next;
+
+    return latest !== undefined;
+};
+
+const resetBookEntryForm = async () => {
+    removeValidationStatus('customer');
+    removeValidationStatus('when');
+    removeValidationStatus('amount');
+    removeValidationStatus('summary');
+    removeValidationStatus('whenTimeText');
+    hideCustomerSuggestions();
+
+    lastPrefill = { summary: '', amount: '' };
+    $('#customerId').val('');
+    $('#customer').val('');
+    $('#when').val(defaultWhen);
+    $('#amount').val('');
+    $('#summary').val('');
+    $('#customer').focus();
+    await setDefaultTime();
+};
+
+const getBookEntryFormValues = () => {
+    var customerId = $('#customerId').val().trim();
+    var when = $('#when').val();
+    var whenTime = normaliseTime($('#whenTimeText').val());
+    var amount = $('#amount').val().trim();
+    var summary = $('#summary').val().trim();
+
+    updateValidationIndicator('customer', customerId.length > 0);
+    validate('when', hasValue);
+    validate('summary', hasValue);
+    validate('amount', hasValidMoneyValue);
+    validate('whenTimeText', hasValidTime);
+
+    var valid = customerId.length > 0 && when.length > 0 && whenTime !== null && moneyRegEx.test(amount) && summary.length > 0;
+
+    if (!valid) return null;
+
+    return {
+        customerId: parseInt(customerId),
+        when: new Date(when + 'T' + whenTime),
+        summary: summary,
+        amount: parseFloat(amount)
+    };
+};
+
+const addNewBookEntry = async addAnother => {
+    var bookEntry = getBookEntryFormValues();
+
+    if (bookEntry === null) return;
+
+    bookEntry.id = await addBookEntry(bookEntry);
+
+    if (addAnother) {
+        $('#bookEntryAdded').text('Added: ' + allCustomersDictionary[bookEntry.customerId].friendly + ' - £' + bookEntry.amount.toFixed(2) + ' on ' + getFormattedDate(bookEntry.when)).show();
+        await resetBookEntryForm();
+        return;
+    }
+
+    $('#bookEntry').hide();
+    scrollToTop();
+    populateBookEntries([ bookEntry ], true);
+};
+
 const createBookEntry = () => {
 
-    addValidation('customer', hasValue);
     addValidation('when', hasValue);
     addValidation('summary', hasValue);
     addValidation('amount', hasValidMoneyValue);
+    addValidation('whenTimeText', hasValidTime);
+
+    $('#whenTime').change(() => {
+        $('#whenTimeText').val($('#whenTime').val());
+        validate('whenTimeText', hasValidTime);
+    });
+
+    $('#whenTimeText').on('input', () => {
+        const time = normaliseTime($('#whenTimeText').val());
+        $('#whenTime').val(time);
+    });
+
+    $('#whenTimeText').blur(() => {
+        const time = normaliseTime($('#whenTimeText').val());
+        if (time !== null) {
+            setWhenTime(time);
+        }
+    });
 
     const createBookEntryModalScreen = () => {
+        editingBookEntry = false;
         $('#createBookEntry').show();
+        $('#createBookEntryAndNext').show();
+        $('#bookEntryAdded').hide();
         $('#updateBookEntry').hide();
         $('#bookEntries').hide();
         $('#createBookEntryError').hide();
         $('#customerDetails').hide();
-        $('#findCustomer').hide();
         $('#customers').hide();
         $('#bookEntry').show();
 
-        removeValidationStatus('customer');
-        removeValidationStatus('when');
-        removeValidationStatus('amount');
-        removeValidationStatus('summary');
-
-        $('#customerId').val('');
-        $('#customer').val('');
-        $('#when').val(defaultWhen);
-        document.getElementById('whenTime').selectedIndex = 0;
-        $('#amount').val('');
-        $('#summary').val('');
-        $('#when').focus();
+        resetBookEntryForm();
     }
 
     $('#createBookEntryModal').click(createBookEntryModalScreen);
     $('#createBookEntryModal2').click(createBookEntryModalScreen);
 
-    $('#customer').click(() => {
-        $('#bookEntry').hide();
-        showFindCustomer();
+    // customer search
+    $('#customer').on('input', () => {
+        $('#customerId').val('');
+        removeValidationStatus('customer');
+        highlightedSuggestion = 0;
+        renderCustomerSuggestions();
     });
 
-    $('#createBookEntry').click(async () => {
-        var customerId = $('#customerId').val().trim();
-        var customer = $('#customer').val().trim();
-        var when = $('#when').val();
-        var whenTime = $('#whenTime').val();
-        var amount = $('#amount').val().trim();
-        var summary = $('#summary').val().trim();
+    $('#customer').on('keydown', e => {
+        if (customerSuggestions.length === 0) return;
 
-        validate('customer', hasValue);
-        validate('when', hasValue);
-        validate('summary', hasValue);
-        validate('amount', hasValidMoneyValue);
-
-        var valid = customerId.length > 0 && when.length > 0 && moneyRegEx.test(amount) && summary.length > 0;
-
-        if (!valid) {
-            return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            const step = e.key === 'ArrowDown' ? 1 : -1;
+            highlightedSuggestion = (highlightedSuggestion + step + customerSuggestions.length) % customerSuggestions.length;
+            renderCustomerSuggestions();
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            chooseCustomerSuggestion(highlightedSuggestion);
+        } else if (e.key === 'Escape') {
+            hideCustomerSuggestions();
         }
-
-        var bookEntry = {
-            customerId: parseInt(customerId),
-            when: new Date(when + 'T' + whenTime),
-            summary: summary,
-            amount: parseFloat(amount),
-        };
-
-        let id = await addBookEntry(bookEntry);
-        bookEntry.id = id;
-        $('#bookEntry').hide();
-        scrollToTop();
-        populateBookEntries([ bookEntry ], true);
     });
+
+    // mousedown rather than click so the input doesn't lose focus and hide the list first
+    $('#customerSuggestions').on('mousedown', 'a', e => {
+        e.preventDefault();
+        chooseCustomerSuggestion(parseInt($(e.currentTarget).data('index')));
+    });
+
+    $('#customer').blur(() => {
+        hideCustomerSuggestions();
+        if ($('#customer').val().trim().length > 0) {
+            updateValidationIndicator('customer', $('#customerId').val().length > 0);
+        }
+    });
+
+    // quick overwrite of prefilled values when tabbing between fields
+    $('#summary, #amount').on('focus', e => e.target.select());
+
+    // a new date on a new entry starts the day again at 09:00
+    $('#when').change(() => {
+        if (!editingBookEntry) setWhenTime('09:00');
+    });
+
+    // Enter saves: Add & Next when adding, Update when editing
+    $('#when, #whenTimeText, #summary, #amount').on('keydown', e => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        $('#whenTimeText').blur();
+
+        if (editingBookEntry) {
+            $('#updateBookEntry').click();
+        } else {
+            addNewBookEntry(true);
+        }
+    });
+
+    $('#createBookEntryAndNext').click(() => addNewBookEntry(true));
+    $('#createBookEntry').click(() => addNewBookEntry(false));
 }
 
 const editBookEntry = async id => {
     bookEntry = await getBookEntryById(id);
+    editingBookEntry = true;
+    hideCustomerSuggestions();
     $('#bookEntries').hide();
     $('#createBookEntryError').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#bookEntry').show();
     $('#createBookEntry').hide();
+    $('#createBookEntryAndNext').hide();
+    $('#bookEntryAdded').hide();
     $('#customers').hide();
     $('#updateBookEntry').show();
 
     $('#customerId').val(bookEntry.customerId);
     $('#customer').val(getFriendlyCustomerInformation(allCustomersDictionary[bookEntry.customerId]));
-    var when = bookEntry.when.toISOString();
-    var date = when.substr(0, when.indexOf('T'));
-    $('#when').val(date);
+    $('#when').val(getWhen(bookEntry.when));
     $('#amount').val(bookEntry.amount.toFixed(2));
     $('#summary').val(bookEntry.summary);
 
-    document.getElementById('whenTime').selectedIndex = 0;
-
-    var time = when.substr(when.indexOf('T') + 1);
-    time = time.substr(0, 5);
-
-    for (var i = 0; i < timeOptions.length; i++) {
-        if (timeOptions[i].text === time) {
-            document.getElementById('whenTime').selectedIndex = i;
-            break;
-        }
-    }
+    // local time rather than UTC, otherwise entries shift an hour during British Summer Time
+    setWhenTime(String(bookEntry.when.getHours()).padStart(2, '0') + ':' + String(bookEntry.when.getMinutes()).padStart(2, '0'));
 
     removeValidationStatus('customer');
     removeValidationStatus('when');
     removeValidationStatus('amount');
     removeValidationStatus('summary');
+    removeValidationStatus('whenTimeText');
 
     $('#when').focus();
 };
 
 const updateBookEntry = () => {
     $('#updateBookEntry').click(async () => {
-        var customerId = $('#customerId').val().trim();
-        var customer = $('#customer').val().trim();
-        var when = $('#when').val();
-        var whenTime = $('#whenTime').val();
-        var amount = $('#amount').val().trim();
-        var summary = $('#summary').val().trim();
+        var values = getBookEntryFormValues();
 
-        validate('customer', hasValue);
-        validate('when', hasValue);
-        validate('summary', hasValue);
-        validate('amount', hasValidMoneyValue);
+        if (values === null) return;
 
-        var valid = customerId.length > 0 && when.length > 0 && moneyRegEx.test(amount) && summary.length > 0;
-
-        if (!valid) {
-            return;
-        }
-
-        bookEntry.customerId = parseInt(customerId);
-        bookEntry.when = new Date(when + 'T' + whenTime);
-        bookEntry.summary = summary;
-        bookEntry.amount = parseFloat(amount);
+        bookEntry.customerId = values.customerId;
+        bookEntry.when = values.when;
+        bookEntry.summary = values.summary;
+        bookEntry.amount = values.amount;
 
         await updateBookEntryRecord(bookEntry);
         $('#bookEntry').hide();
@@ -520,38 +782,8 @@ const updateBookEntry = () => {
     });
 };
 
-const showFindCustomer = () => {
-    $('#findCustomer').show();
-    $('#filter').val('');
-    $('#resultsBody').empty();
-    $('#results').hide();
-    $('#filter').focus();
-    scrollToTop();
-}
-
-const findCustomer = () => {
-    $('#resultsBody').empty();
-    $('#searchError').hide();
-
-    var filter = $('#filter').val().trim().toLowerCase();
-
-    if (filter.length === 0) {
-        return;
-    }
-
-    var html = '';
-
-    var customers = allCustomers.filter(function(item) {return item.full.indexOf(filter) !== -1; });
-
-    customers.forEach(function(customer) {
-        html += '<tr class="selectableRow" onclick="javascript:$(this).find(\'input\').prop(\'checked\', true);selectChosenCustomer();"><td><input type="radio" name="customerradio" value="' + customer.id + '" data-miles="' + customer.miles + '" data-summary="' + getFriendlyCustomerInformation(customer) + '"></td><td>' + customer.name  + '</td><td>' + customer.addressLine1  + '</td><td>' + customer.town + '</td></tr>';
-    });
-
-    $('#results').show();
-    $('#resultsBody').append(html);
-};
-
 const findCustomer2 = () => {
+    updateQueryString();
     $('#customersBody').empty();
 
     var filter = $('#customerFilter').val().trim().toLowerCase();
@@ -576,22 +808,25 @@ const removeValidationStatus = id => {
     $('#' + id + 'Container').removeClass('has-danger')
 };
 
-const selectChosenCustomer = () => {
-    var input = $("input:radio[name='customerradio']:checked");
-
-    var id = input.val();
-
-    if (id === undefined) return;
-
-    $('#findCustomer').hide();
+const setBookEntryCustomer = async customer => {
     $('#bookEntry').show();
 
-    $('#customerId').val(id);
-    $('#customer').val(input.data().summary);
+    $('#customerId').val(customer.id);
+    $('#customer').val(getFriendlyCustomerInformation(customer));
     removeValidationStatus('customer');
     $('#customerContainer').addClass('has-success')
     $('#createBookEntryError').hide();
-    miles = parseFloat(input.data().miles)
+    miles = customer.miles;
+
+    const prefilled = !editingBookEntry && await prefillFromLatestEntry(customer.id);
+
+    // prefilled from their last entry: usually only the date needs changing, so go there.
+    // otherwise jump to summary with its text selected, ready to type
+    if (prefilled) {
+        $('#when').focus();
+    } else {
+        $('#summary').focus().select();
+    }
 };
 
 const createExpense = () => {
@@ -603,13 +838,13 @@ const createExpense = () => {
     addValidation('expenseMiles', hasValidMilesValue);
 
     $('#createExpenseModal').click(function() {
+        populateSupplierSuggestions();
         $('#createBookEntry').show();
         $('#updateBookEntry').hide();
         $('#bookEntries').hide();
         $('#createBookEntryError').hide();
         $('#createExpenseError').hide();
         $('#customerDetails').hide();
-        $('#findCustomer').hide();
         $('#customers').hide();
         $('#bookEntry').hide();
         $('#createExpense').show();
@@ -618,9 +853,7 @@ const createExpense = () => {
 
         $('#expense').show();
 
-        var date = new Date().toISOString();
-        date = date.substr(0, date.indexOf('T'));
-        $('#expenseWhen').val(date);
+        $('#expenseWhen').val(getWhen(new Date()));
         $('#expenseSupplier').val('');
         $('#expenseAmount').val('');
         $('#expenseSummary').val('');
@@ -668,12 +901,30 @@ const createExpense = () => {
     });
 };
 
+// suppliers from all past expenses, most recently used first, one per name ignoring case
+const populateSupplierSuggestions = async () => {
+    const seen = new Set();
+    let html = '';
+
+    (await getAllExpenses(true)).forEach(e => {
+        const supplier = e.supplier.trim();
+        const key = supplier.toLowerCase();
+
+        if (key.length > 0 && !seen.has(key)) {
+            seen.add(key);
+            html += '<option value="' + escapeHtml(supplier) + '">';
+        }
+    });
+
+    $('#supplierSuggestions').html(html);
+};
+
 const editExpense = async id => {
+    populateSupplierSuggestions();
     expense = await getExpenseById(id);
     $('#bookEntries').hide();
     $('#createExpenseError').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#expense').show();
     $('#createBookEntry').hide();
     $('#customers').hide();
@@ -681,10 +932,7 @@ const editExpense = async id => {
     $('#createExpense').hide();
     $('#updateExpense').show();
 
-    var when = expense.when.toISOString();
-    var date = when.substr(0, when.indexOf('T'));
-
-    $('#expenseWhen').val(date);
+    $('#expenseWhen').val(getWhen(expense.when));
     $('#expenseAmount').val(expense.amount.toFixed(2));
     $('#expenseSummary').val(expense.summary);
     $('#expenseSupplier').val(expense.supplier);
@@ -713,7 +961,7 @@ const updateExpense = () => {
         validate('expenseAmount', hasValidMoneyValue);
         validate('expenseMiles', hasValidMilesValue);
 
-        var valid = when.length > 0 && supplier.length > 0 && summary.length > 0 && moneyRegEx.test(amount) && milesRegEx.test(amount);
+        var valid = when.length > 0 && supplier.length > 0 && summary.length > 0 && moneyRegEx.test(amount) && milesRegEx.test(miles);
 
         if (!valid) return;
 
@@ -743,7 +991,6 @@ const editSettings = id => {
     $('#bookEntries').hide();
     $('#createExpenseError').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#expense').hide();
     $('#createBookEntry').hide();
     $('#customers').hide();
@@ -1012,6 +1259,7 @@ const bookEntryDateFiltering = () => {
     $('#year').change(() => {
         populateMonths();
         showRelevantBookEntries();
+        updateQueryString();
     });
 
     $('#month').blur(() => {
@@ -1020,6 +1268,7 @@ const bookEntryDateFiltering = () => {
 
     $('#month').change(() => {
         showRelevantBookEntries();
+        updateQueryString();
     });
 
     $('#entriesDisplay').change(() => {
@@ -1032,7 +1281,7 @@ const bookEntriesTableHeader = '<table class="table"><thead><tr><th>Date</th><th
 
 const getBookEntryRow = bookEntry => {
     var bookEntryCustomer = allCustomersDictionary[bookEntry.customerId];
-    return '<tr class="selectableRow" onclick="javascript:editBookEntry(' + bookEntry.id + ');"><td>' + getFormattedDate(bookEntry.when) + '</td><td>' + bookEntryCustomer.friendly + '</td><td>£' + bookEntry.amount.toFixed(2) + '</td><td>' + bookEntryCustomer.miles.toFixed(2) + '</td><td>' + bookEntry.summary + '</td><td><button type="button" class="btn btn-primary" onclick="event.stopPropagation();deleteBookEntry(' + bookEntry.id  + ')">Delete</button></td></tr>';
+    return '<tr class="selectableRow" onclick="javascript:editBookEntry(' + bookEntry.id + ');"><td>' + getFormattedDate(bookEntry.when) + '</td><td>' + escapeHtml(bookEntryCustomer.friendly) + '</td><td>£' + bookEntry.amount.toFixed(2) + '</td><td>' + bookEntryCustomer.miles.toFixed(2) + '</td><td>' + escapeHtml(bookEntry.summary) + '</td><td><button type="button" class="btn btn-primary" onclick="event.stopPropagation();deleteBookEntry(' + bookEntry.id  + ')">Delete</button></td></tr>';
 };
 
 const processBookEntries = (bookEntries, removeCollapseButton) => {
@@ -1149,6 +1398,7 @@ const processBookEntries = (bookEntries, removeCollapseButton) => {
     $('#totalMiles').html(totalMiles.toFixed(2));
     $('#totalMilesCost').html(totalMilesCost.toFixed(2));
     $('#totalEntries').html(totalEntries);
+    updateQueryString();
 };
 
 const populateBookEntries = async (providedBookEntries, removeCollapseButton) => {
@@ -1159,7 +1409,6 @@ const populateBookEntries = async (providedBookEntries, removeCollapseButton) =>
     setCurrentView('entries');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#customers').hide();
     $('#tools').hide();
     $('#charts').hide();
@@ -1192,10 +1441,15 @@ const download = async () => {
     let expenses = await getAllExpenses(everything);
     let settings = await getAllSettings();
 
+    // set before exporting so an import restores the date of this backup
+    var setting = settings[0];
+    setting.downloaded = new Date();
+
     let data = {
         bookEntries: bookEntries,
         customers: customers,
-        expenses: expenses
+        expenses: expenses,
+        settings: settings
     };
 
     var name = getFormattedDate(new Date());
@@ -1213,9 +1467,6 @@ const download = async () => {
     // see FileSaver.js
     saveAs(content, zipFileName);
 
-    var setting = settings[0];
-    setting.downloaded = new Date();
-    
     await updateSettingRecord(setting);
 
     if (setting.email !== undefined && setting.email !== null && setting.email.length > 0) {
@@ -1281,90 +1532,101 @@ const updateProgress = progressMade => {
     $('#progress .progress-bar').attr('aria-valuenow', progressMade.toString());
 };
 
+// Replaces all data in a single transaction, so if anything fails nothing is changed.
+// Settings are only replaced when the file contains them (older exports don't).
+const importData = state => new Promise((resolve, reject) => {
+    const hasSettings = Array.isArray(state.settings) && state.settings.length > 0;
+    const records = {
+        customer: state.customers,
+        bookEntry: state.bookEntries,
+        expenses: state.expenses
+    };
+
+    if (hasSettings) {
+        records.settings = state.settings;
+    }
+
+    const storeNames = Object.keys(records);
+    const recordsToImport = storeNames.reduce((count, name) => count + records[name].length, 0);
+    let recordsImported = 0;
+
+    const transaction = db.transaction(storeNames, 'readwrite');
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error);
+
+    storeNames.forEach(name => {
+        const store = transaction.objectStore(name);
+        store.clear();
+
+        records[name].forEach(record => {
+            store.add(record).onsuccess = () => {
+                recordsImported++;
+                updateProgress(Math.min(99, Math.max(2, Math.floor((recordsImported / recordsToImport) * 100))));
+            };
+        });
+    });
+});
+
+const parseImportFile = json => {
+    const state = JSON.parse(json);
+
+    if (!Array.isArray(state.customers) || !Array.isArray(state.bookEntries) || !Array.isArray(state.expenses)) {
+        throw new Error('This file is not a book keeping export.');
+    }
+
+    state.bookEntries.forEach(bookEntry => {
+        bookEntry.when = new Date(bookEntry.when);
+        delete bookEntry.customer;
+        delete bookEntry.miles;
+    });
+
+    state.expenses.forEach(expense => {
+        expense.when = new Date(expense.when);
+    });
+
+    (state.settings || []).forEach(setting => {
+        if (setting.downloaded) {
+            setting.downloaded = new Date(setting.downloaded);
+        }
+    });
+
+    return state;
+};
+
 const openFile = event => {
     updateProgress(1);
 
     $('#progress').show();
-    
+
     var input = event.target;
 
     var reader = new FileReader();
-    reader.onload = function() {
-        JSZip.loadAsync(reader.result)
-            .then(function(content) {
-                var keys = Object.keys(content.files);
-                return content.files[keys[0]].async('text');
-            })
-            .then(async json => {
-                $('#bookEntries').hide();
-                var state = JSON.parse(json);
-                updateProgress(2);
+    reader.onload = async () => {
+        try {
+            const content = await JSZip.loadAsync(reader.result);
+            const keys = Object.keys(content.files);
 
-                var recordsToImport = (state.customers.length + state.bookEntries.length + state.expenses.length) + 2;
+            if (keys.length === 0) {
+                throw new Error('The zip file is empty.');
+            }
 
-                function showProgressToUser() {
-                    var recordsImported = (numberOfCustomersImported + numberOfBookEntriesImported + numberOfExpensesImported) + 2;
+            const state = parseImportFile(await content.files[keys[0]].async('text'));
+            updateProgress(2);
 
-                    var progressMade = parseInt(Math.floor((recordsImported / recordsToImport) * 100));
+            await importData(state);
 
-                    if (progressMade < 2) {
-                        progressMade = 2;
-                    }
+            setting = (await getAllSettings())[0];
+            allCustomers = await getAllCustomers();
+            buildCustomersDictionary(allCustomers);
 
-                    if (progressMade > 99) {
-                        progressMade = 99;
-                    }
-
-                    updateProgress(progressMade);
-                }
-
-                var customersTransaction = db.transaction("customer", "readwrite");
-                var customersStore = customersTransaction.objectStore('customer');
-                customersStore.clear();
-
-                var numberOfCustomersImported = 0;
-                var numberOfBookEntriesImported = 0;
-                var numberOfExpensesImported = 0;
-
-                for (var i = 0; i < state.customers.length; i++) {
-                    await addCustomer(state.customers[i]);
-                    numberOfCustomersImported++;
-                    showProgressToUser();
-                }
-
-                var bookyEntryTransaction = db.transaction("bookEntry", "readwrite");
-                var bookEntryStore = bookyEntryTransaction.objectStore('bookEntry');
-                bookEntryStore.clear();
-
-                for (var i = 0; i < state.bookEntries.length; i++) {
-                    let bookEntry = state.bookEntries[i];
-                    bookEntry.when = new Date(bookEntry.when);
-                    delete bookEntry.customer;
-                    delete bookEntry.miles;
-                    await addBookEntry(bookEntry);
-                    numberOfBookEntriesImported++;
-                    showProgressToUser();
-                }
-
-                var expensesTransaction = db.transaction("expenses", "readwrite");
-                var expensesStore = expensesTransaction.objectStore('expenses');
-                expensesStore.clear();
-
-                for (var i = 0; i < state.expenses.length; i++) {
-                    let expense = state.expenses[i];
-                    expense.when = new Date(expense.when);
-                    await addExpense(expense);
-                    numberOfExpensesImported++;
-                    showProgressToUser();
-                }
-
-                allCustomers = await getAllCustomers();
-                buildCustomersDictionary(allCustomers);
-
-                $('#progress').hide();
-                $("#importForm").get(0).reset();
-                populateBookEntries();
-            });
+            $('#progress').hide();
+            $("#importForm").get(0).reset();
+            populateBookEntries();
+        } catch (err) {
+            $('#progress').hide();
+            $("#importForm").get(0).reset();
+            alert('Import failed, your existing data has not been changed.\n\n' + (err && err.message ? err.message : err));
+        }
     };
 
     reader.readAsArrayBuffer(input.files[0]);
@@ -1446,6 +1708,28 @@ const searchBookEntries = () => {
 
 };
 
+// Asks the browser not to clear the data on its own (e.g. when disk space is low, or Safari after 7 days
+// without a visit). It only changes how the browser treats the existing database - no data is moved or changed.
+const requestPersistentStorage = async () => {
+    if (!navigator.storage || !navigator.storage.persist) return false;
+    if (await navigator.storage.persisted()) return true;
+    return await navigator.storage.persist();
+};
+
+const showStorageStatus = async () => {
+    let persisted = false;
+
+    try {
+        persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
+    } catch (err) {
+        persisted = false;
+    }
+
+    $('#storageStatus').text(persisted
+        ? 'Storage: persistent - the browser will not clear this data on its own.'
+        : 'Storage: not persistent - the browser may clear this data if disk space runs low. Keep exporting backups.');
+};
+
 const initialise = () => {
     google.charts.load('current', {packages: ['corechart', 'line']});
 
@@ -1496,6 +1780,9 @@ const initialise = () => {
 
         await initialiseSettings();
 
+        // don't hold up loading the app, and never let this stop it working
+        requestPersistentStorage().catch(() => false);
+
         const params = new URLSearchParams(location.search);
         initialiseDateFilters(params);
 
@@ -1509,7 +1796,6 @@ const initialise = () => {
         updateCustomer();
         createExpense();
         updateExpense();
-        findCustomer();
         createSettings();
         updateSettings();
         dateFilters();
@@ -1524,18 +1810,8 @@ const initialise = () => {
             downloadCsv();
         });
 
-        var date = new Date().toISOString();
-        date = date.substr(0, date.indexOf('T'));
-        $('#defaultWhen').val(date);
-
-        timeOptions = document.getElementById('whenTime').options;
 
         var timeout;
-        $('#filter').on('keyup input', function() {
-            clearTimeout(timeout);
-            timeout = setTimeout(findCustomer, 100);
-        });
-
         $('#customerFilter').on('keyup input', function() {
             clearTimeout(timeout);
             timeout = setTimeout(findCustomer2, 100);
@@ -1543,7 +1819,7 @@ const initialise = () => {
 
         allCustomers = await getAllCustomers();
         buildCustomersDictionary(allCustomers);
-        showInitialView(params.get('view'));
+        showInitialView(params);
         promptForDownload();
     };
 };
@@ -1559,10 +1835,10 @@ const buildCustomersDictionary = customers => {
 };
 
 const customers = async () => {
+    $('#customerFilter').val('');
     setCurrentView('customers');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#bookEntries').hide();
     $('#tools').hide();
     $('#charts').hide();
@@ -1571,7 +1847,6 @@ const customers = async () => {
     $('#expense').hide();
     $('#settings').hide();
     $('#findBookEntries').hide();
-    $('#customerFilter').val('');
     $('#customers').show();
 
     $('#customersBody').empty();
@@ -1588,13 +1863,12 @@ const customers = async () => {
     $('#customersBody').append(html);
 };
 
-const getCustomerRow = customer => '<tr class="selectableRow" onclick="javascript:editCustomer(' + customer.id + ');"><td>' + customer.name  + '</td><td>' + customer.addressLine1  + '</td><td>' + customer.town + '</td><td>' + customer.postcode + '</td><td>' + customer.miles + '</td></tr>';
+const getCustomerRow = customer => '<tr class="selectableRow" onclick="javascript:editCustomer(' + customer.id + ');"><td>' + escapeHtml(customer.name) + '</td><td>' + escapeHtml(customer.addressLine1) + '</td><td>' + escapeHtml(customer.town) + '</td><td>' + escapeHtml(customer.postcode) + '</td><td>' + customer.miles + '</td></tr>';
 
 const expenses = async () => {
     setCurrentView('expenses');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#bookEntries').hide();
     $('#tools').hide();
     $('#charts').hide();
@@ -1620,7 +1894,7 @@ const expenses = async () => {
             total += expense.amount;
             totalMiles += expense.miles;
             totalMilesCost += (expense.miles * setting.costPerMile);
-            html += '<tr class="selectableRow" onclick="javascript:editExpense(' + expense.id + ');"><td>' + getWhen(expense.when, true) + '</td><td>' + expense.supplier  + '</td><td>' + expense.summary + '</td><td>' + expense.amount.toFixed(2) + '</td><td>' + expense.miles.toFixed(2) + '</td><td><button type="button" class="btn btn-primary" onclick="event.stopPropagation();deleteExpense(' + expense.id  + ')">Delete</button></td></tr>';
+            html += '<tr class="selectableRow" onclick="javascript:editExpense(' + expense.id + ');"><td>' + getWhen(expense.when, true) + '</td><td>' + escapeHtml(expense.supplier) + '</td><td>' + escapeHtml(expense.summary) + '</td><td>' + expense.amount.toFixed(2) + '</td><td>' + expense.miles.toFixed(2) + '</td><td><button type="button" class="btn btn-primary" onclick="event.stopPropagation();deleteExpense(' + expense.id  + ')">Delete</button></td></tr>';
         });
 
         $('#totalExpenses').html(total.toFixed(2));
@@ -1638,7 +1912,6 @@ const showSettings = async () => {
     setCurrentView('settings');
     $('#bookEntry').hide();
     $('#customerDetails').hide();
-    $('#findCustomer').hide();
     $('#bookEntries').hide();
     $('#tools').hide();
     $('#charts').hide();
@@ -1655,6 +1928,7 @@ const showSettings = async () => {
     setting = allSettings[0];
 
     editSettings();
+    showStorageStatus();
 };
 
 const tools = () => {
@@ -1662,7 +1936,6 @@ const tools = () => {
     $('#tools').show();
     $('#bookEntries').hide();
     $('#bookEntry').hide();
-    $('#findCustomer').hide();
     $('#createCustomerError').hide();
     $('#expenses').hide();
     $('#expense').hide();
@@ -1721,8 +1994,6 @@ const getChartData = async () => {
 
             chartData.push([`${month} ${year}`, amount]);
         });
-
-        addedMonths = true;
     });
 
     return chartData;
@@ -1735,7 +2006,6 @@ const charts = async () => {
     $('#tools').hide();
     $('#bookEntries').hide();
     $('#bookEntry').hide();
-    $('#findCustomer').hide();
     $('#createCustomerError').hide();
     $('#expenses').hide();
     $('#expense').hide();
