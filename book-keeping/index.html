@@ -123,14 +123,17 @@
                             <label for="customerId">Customer Id</label>
                             <input id="customerId" class="form-control" required="" readonly="readonly">
                         </div>
-                        <div id="customerContainer" class="form-group">
+                        <div id="customerContainer" class="form-group" style="position: relative;">
                             <label for="customer">Customer</label>
-                        <input id="customer" class="form-control" required="" readonly="readonly">
+                            <input id="customer" class="form-control" required="" placeholder="Type to search name, address or town" autocomplete="off">
+                            <ul id="customerSuggestions" class="dropdown-menu" style="width: 100%;"></ul>
                         </div>
                         <div class="form-group" id="whenContainer">
                             <label for="when">When</label>
                             <input id="when" type="date" class="form-control" required="" onchange="javascript:defaultWhen = $('#when').val();">
-                            <select id="whenTime" class="form-control" style="margin-top: 8px;">
+                            <div id="whenTimeTextContainer" style="margin-top: 8px; display: flex; gap: 8px;">
+                            <input id="whenTimeText" class="form-control" placeholder="HH:MM" style="width: 100px;" onClick="this.select();">
+                            <select id="whenTime" class="form-control">
                                 <option>09:00</option>
                                 <option>09:15</option>
                                 <option>09:30</option>
@@ -181,6 +184,7 @@
                                 <option>20:45</option>
                                 <option>21:00</option>
                             </select>
+                            </div>
                         </div>
                         <div class="form-group" id="summaryContainer">
                             <label for="summary">Summary of work</label>
@@ -193,6 +197,8 @@
                         <div id="createBookEntryError" class="alert alert-danger" role="alert">
                             Populate fields correctly!
                         </div>
+                        <div id="bookEntryAdded" class="alert alert-success" role="alert"></div>
+                        <button id="createBookEntryAndNext" type="button" class="btn btn-default btn-primary inputMargin" title="Enter">Add &amp; Next</button>
                         <button id="createBookEntry" type="button" class="btn btn-default btn-primary inputMargin" type="submit">Add Book Entry</button>
                         <button id="updateBookEntry" type="button" class="btn btn-default btn-primary inputMargin" type="submit">Update Book Entry</button>
                     </div>
@@ -213,7 +219,8 @@
                         </div>
                         <div class="form-group" id="expenseSupplierContainer">
                             <label for="expenseSupplier">Supplier</label>
-                            <input id="expenseSupplier" class="form-control" required="">
+                            <input id="expenseSupplier" class="form-control" required="" list="supplierSuggestions">
+                            <datalist id="supplierSuggestions"></datalist>
                         </div>
                         <div class="form-group" id="expenseSummaryContainer">
                             <label for="expenseSummary">Summary of supplies</label>
@@ -264,37 +271,8 @@
                             <label for="emailcopy">Export data email cc</label>
                             <input id="emailcopy" class="form-control" required="">
                         </div>
+                        <p id="storageStatus" class="help-block"></p>
                         <button id="updateSettings" type="button" class="btn btn-default btn-primary inputMargin" type="submit">Update Settings</button>
-                    </div>
-                </div>
-            </form>
-        </div>
-
-        <div id="findCustomer" class="col-md-12 clear">
-            <form autocomplete="off">
-                <div class="panel panel-default clear">
-                    <div class="panel-heading">
-                        <h3 class="panel-title">Find Customer <button id="createCustomerModal3" type="button" class="btn btn-default btn-primary">Customer +</button></h3>
-                    </div>
-                    <div class="panel-body">
-                        <div class="form-group">
-                            <label for="filter" class="sr-only">Search filter</label>
-                            <input id="filter" class="form-control" required="" autofocus="">
-                        </div>
-                        <div id="results">
-                            <table class="table">
-                                <thead>
-                                    <tr>
-                                        <th>Select</th>
-                                        <th>Name</th>
-                                        <th>Address line 1</th>
-                                        <th>Town</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="resultsBody">
-                                </tbody>
-                            </table>
-                        </div>
                     </div>
                 </div>
             </form>
@@ -423,7 +401,6 @@
     <script src="jquery-1.12.4.min.js"></script>
     <!-- Include all compiled plugins (below), or include individual files as needed -->
     <script src="bootstrap.min.js"></script>
-    <script src="moment.min.js"></script>
     <script src="jszip.min.js"></script>
     <script src="FileSaver.js"></script>
     <script src="charts-loader.js"></script>
