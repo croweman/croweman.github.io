@@ -212,14 +212,14 @@
         return new Date(date.getFullYear(), date.getMonth() - 1, 1);
     };
 
-    let min = new Date(seizureData[0][0]);
-    let max = new Date(seizureData[seizureData.length - 1][0]);
+    const sortedDates = seizureData.map(x => x[0]).sort();
+    let min = new Date(sortedDates[0]);
+    let max = new Date(sortedDates[sortedDates.length - 1]);
 
     while (min < max) {
         let current = addOneMonthFromStartOfMonth(min);
         let datePrefix = current.getFullYear() + "-" + (current.getMonth() + 1).toString().padStart(2, "0") + "-";
         min = addOneMonthFromStartOfMonth(min);
-        console.log(min)
 
         if (!seizureData.find(x => x[0].startsWith(datePrefix))) {
             seizureData.push([datePrefix + "01", "00:01", "Placeholder", true]);
