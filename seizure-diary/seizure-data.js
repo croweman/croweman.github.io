@@ -1,6 +1,7 @@
 // Seizure diary data.
 // Each entry is [date, time, symptoms?] - symptoms is optional.
 const seizureData = [
+["2026-12-29", "07:00",""],
 ["2026-12-09", "07:05",""],
 ["2026-12-08", "18:25",""],
 ["2026-12-08", "06:40",""],
